@@ -1,0 +1,577 @@
+
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Classroom Bathroom Queue & Usage Tracker</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styles for better readability and mobile experience */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fb;
+        }
+        .card {
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+        .status-in-use {
+            animation: pulse-red 2s infinite;
+        }
+        .status-available {
+            animation: pulse-green 2s infinite;
+        }
+        @keyframes pulse-red {
+            0%, 100% { background-color: #fca5a5; }
+            50% { background-color: #ef4444; }
+        }
+        @keyframes pulse-green {
+            0%, 100% { background-color: #a7f3d0; }
+            50% { background-color: #10b981; }
+        }
+        /* Style for the tracking table headers */
+        #usage-table th {
+            cursor: pointer;
+            transition: background-color 0.2s;
+        }
+        #usage-table th:hover {
+            background-color: #e0e7ff;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="app" class="min-h-screen p-4 sm:p-8 flex items-start justify-center">
+        <div class="w-full max-w-lg">
+
+            <!-- Title & Status Section -->
+            <div class="card bg-white p-6 rounded-xl mb-6">
+                <h1 class="text-3xl font-extrabold text-gray-800 mb-4 text-center">Bathroom Queue Manager</h1>
+                
+                <div id="auth-status" class="text-xs text-center text-gray-500 mb-4">
+                    Connecting to database...
+                </div>
+
+                <div id="status-display" class="p-4 rounded-lg text-center font-bold transition duration-300">
+                    <!-- Status is rendered here -->
+                </div>
+            </div>
+
+            <!-- Join Queue Form -->
+            <div class="card bg-white p-6 rounded-xl mb-8">
+                <h2 class="text-xl font-semibold text-gray-700 mb-3">Join the Line</h2>
+                
+                <input type="text" id="name-input" placeholder="Enter your name (e.g., Jane D.)"
+                       class="w-full p-3 mb-4 border-2 border-indigo-200 rounded-lg focus:outline-none focus:border-indigo-500 transition duration-150">
+                
+                <button onclick="handleJoinQueue()" id="join-btn" disabled
+                        class="w-full bg-indigo-500 text-white font-bold py-3 px-4 rounded-lg hover:bg-indigo-600 transition duration-200 disabled:opacity-50">
+                    <span id="join-text">Loading...</span>
+                </button>
+            </div>
+
+            <!-- Queue and Management Section -->
+            <div class="card bg-white p-6 rounded-xl mb-8">
+                <h2 class="text-xl font-semibold text-gray-700 mb-4">Waiting Line (<span id="queue-count">0</span> people)</h2>
+                
+                <div id="queue-list" class="space-y-3">
+                    <p id="queue-placeholder" class="text-gray-500 italic text-center">No one is waiting. Go ahead and join!</p>
+                    <!-- Queue items are rendered here -->
+                </div>
+
+                <!-- Admin/Teacher Controls -->
+                <div id="admin-controls" class="mt-6 pt-4 border-t border-gray-100 space-y-3 hidden">
+                    <h3 class="text-lg font-semibold text-indigo-700">Teacher Tools</h3>
+                    <div id="current-user-info" class="p-3 bg-indigo-50 rounded-lg text-sm">
+                        <!-- Current user name and actions displayed here -->
+                    </div>
+                </div>
+            </div>
+
+            <!-- Usage Tracking Dashboard -->
+            <div class="card bg-white p-6 rounded-xl">
+                <h2 class="text-xl font-semibold text-gray-700 mb-4">Usage History Tracker</h2>
+                <div id="usage-list">
+                    <!-- Usage history table rendered here -->
+                    <p id="usage-placeholder" class="text-gray-500 italic text-center">No usage data recorded yet.</p>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, setDoc, getDoc, updateDoc, collection, addDoc, serverTimestamp, query } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Set Firestore debug level
+        setLogLevel('Debug');
+        
+        // --- GLOBAL VARIABLES (Provided by Canvas Environment) ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db;
+        let auth;
+        let userId = null;
+        let queueRef;
+        let historyCollectionRef;
+        let isAuthReady = false;
+        let timerInterval = null;
+        let usageData = {}; // Stores aggregated usage data { name: count }
+        let currentSort = { key: 'count', direction: 'desc' }; // Default sort
+
+        // --- DOM Elements ---
+        const statusDisplay = document.getElementById('status-display');
+        const queueList = document.getElementById('queue-list');
+        const queueCount = document.getElementById('queue-count');
+        const queuePlaceholder = document.getElementById('queue-placeholder');
+        const joinBtn = document.getElementById('join-btn');
+        const joinText = document.getElementById('join-text');
+        const nameInput = document.getElementById('name-input');
+        const adminControls = document.getElementById('admin-controls');
+        const currentUserInfo = document.getElementById('current-user-info');
+        const authStatus = document.getElementById('auth-status');
+        const usageList = document.getElementById('usage-list');
+        const usagePlaceholder = document.getElementById('usage-placeholder');
+
+
+        // --- Utility Functions ---
+
+        /** Converts milliseconds to HH:MM:SS format */
+        function formatTime(ms) {
+            const totalSeconds = Math.floor(ms / 1000);
+            const hours = Math.floor(totalSeconds / 3600);
+            const minutes = Math.floor((totalSeconds % 3600) / 60);
+            const seconds = totalSeconds % 60;
+
+            const pad = (num) => String(num).padStart(2, '0');
+
+            if (hours > 0) {
+                return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+            } else {
+                return `${pad(minutes)}:${pad(seconds)}`;
+            }
+        }
+
+        /** Handles all asynchronous network/database operations with exponential backoff */
+        async function runWithBackoff(operation, maxRetries = 5) {
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    return await operation();
+                } catch (error) {
+                    if (i === maxRetries - 1) {
+                        console.error('Max retries reached. Operation failed:', error);
+                        throw error;
+                    }
+                    const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+                    // console.log(`Attempt ${i + 1} failed. Retrying in ${delay / 1000}s...`);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                }
+            }
+        }
+
+        // --- History Tracking Functions ---
+
+        /** Logs a successful trip to the usage history collection */
+        async function logUsageHistory(name) {
+            if (!historyCollectionRef) return;
+            try {
+                // The document path for public shared data: /artifacts/{appId}/public/data/usage_history
+                await runWithBackoff(() => addDoc(historyCollectionRef, {
+                    name: name,
+                    timestamp: serverTimestamp(),
+                    day: new Date().toLocaleDateString('en-US') // Simple day tracking for potential future filtering
+                }));
+                console.log(`Usage logged for: ${name}`);
+            } catch (error) {
+                console.error("Error logging usage history:", error);
+            }
+        }
+
+        /** Aggregates all usage data and renders the history table */
+        function renderUsageHistory(docs) {
+            usageData = {}; // Reset aggregation
+
+            docs.forEach(doc => {
+                const data = doc.data();
+                if (data.name) {
+                    usageData[data.name] = (usageData[data.name] || 0) + 1;
+                }
+            });
+
+            const aggregatedList = Object.entries(usageData).map(([name, count]) => ({ name, count }));
+
+            if (aggregatedList.length === 0) {
+                usagePlaceholder.classList.remove('hidden');
+                usageList.innerHTML = '';
+                return;
+            }
+
+            usagePlaceholder.classList.add('hidden');
+            
+            // Sort the list
+            aggregatedList.sort((a, b) => {
+                let comparison = 0;
+                if (currentSort.key === 'name') {
+                    comparison = a.name.localeCompare(b.name);
+                } else if (currentSort.key === 'count') {
+                    comparison = a.count - b.count;
+                }
+                return currentSort.direction === 'asc' ? comparison : comparison * -1;
+            });
+
+            // Create the table structure
+            let tableHTML = `
+                <table id="usage-table" class="min-w-full divide-y divide-gray-200">
+                    <thead>
+                        <tr class="bg-indigo-100 text-left text-xs font-semibold text-indigo-700 uppercase tracking-wider rounded-t-lg">
+                            <th scope="col" class="px-6 py-3 rounded-tl-lg" onclick="window.sortUsage('name')">
+                                Student ${currentSort.key === 'name' ? (currentSort.direction === 'asc' ? '▲' : '▼') : ''}
+                            </th>
+                            <th scope="col" class="px-6 py-3 rounded-tr-lg" onclick="window.sortUsage('count')">
+                                Frequency ${currentSort.key === 'count' ? (currentSort.direction === 'asc' ? '▲' : '▼') : ''}
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-200">
+            `;
+
+            aggregatedList.forEach(item => {
+                tableHTML += `
+                    <tr class="hover:bg-gray-50">
+                        <td class="px-6 py-3 whitespace-nowrap text-sm font-medium text-gray-900">${item.name}</td>
+                        <td class="px-6 py-3 whitespace-nowrap text-sm text-gray-500">${item.count}</td>
+                    </tr>
+                `;
+            });
+
+            tableHTML += `
+                    </tbody>
+                </table>
+            `;
+            usageList.innerHTML = tableHTML;
+        }
+
+        /** Handles sorting the usage table when a header is clicked */
+        window.sortUsage = function(key) {
+            if (currentSort.key === key) {
+                currentSort.direction = currentSort.direction === 'asc' ? 'desc' : 'asc';
+            } else {
+                currentSort.key = key;
+                currentSort.direction = 'desc'; // Default to descending for new sort key
+            }
+            // Re-render the list with the current data and new sort order
+            // Since we use onSnapshot, the docs array isn't globally available, so we re-render using aggregated data
+            renderUsageHistory(historyCollectionRef._query.docs || []); // A quick hack to access the latest docs if available
+            // Note: Since we don't have direct access to the `onSnapshot` docs outside the callback, we rely on the next snapshot or the aggregated `usageData`. For simplicity here, we'll re-render the list based on the aggregated data structure.
+            const tempDocs = Object.entries(usageData).map(([name, count]) => ({ data: () => ({ name }), count }));
+            renderUsageHistory(tempDocs);
+        }
+
+        // --- Queue Logic ---
+
+        let currentQueueState = { queue: [], current_user: null, start_time: null };
+
+        /** Renders the current state of the queue and bathroom status */
+        function renderState(state) {
+            currentQueueState = state; // Update global state
+            const { queue, current_user, start_time } = state;
+
+            // 1. Render Bathroom Status
+            statusDisplay.className = 'p-4 rounded-lg text-center font-bold transition duration-300';
+            if (current_user && start_time) {
+                statusDisplay.classList.add('bg-red-500', 'text-white', 'status-in-use');
+                statusDisplay.innerHTML = `
+                    <p class="text-xl">IN USE: ${current_user}</p>
+                    <p id="timer" class="text-4xl mt-1">--:--</p>
+                `;
+                startTimer(start_time);
+            } else {
+                statusDisplay.classList.add('bg-green-500', 'text-white', 'status-available');
+                statusDisplay.innerHTML = `<p class="text-3xl">AVAILABLE!</p>`;
+                stopTimer();
+                // If available and queue has people, automatically send the next person
+                if (queue.length > 0) {
+                    sendNextInQueue();
+                }
+            }
+
+            // 2. Render Queue List
+            queueList.innerHTML = '';
+            queueCount.textContent = queue.length;
+            
+            if (queue.length === 0) {
+                queuePlaceholder.classList.remove('hidden');
+            } else {
+                queuePlaceholder.classList.add('hidden');
+                queue.forEach((name, index) => {
+                    const listItem = document.createElement('div');
+                    listItem.className = 'flex items-center justify-between p-3 bg-gray-50 rounded-lg text-gray-700 shadow-sm';
+                    listItem.innerHTML = `
+                        <span class="font-medium">${index + 1}. ${name}</span>
+                        <span class="text-xs font-semibold text-indigo-500">${index === 0 ? 'NEXT' : 'WAITING'}</span>
+                    `;
+                    queueList.appendChild(listItem);
+                });
+            }
+
+            // 3. Render Admin Controls
+            adminControls.classList.add('hidden');
+            if (current_user && start_time) {
+                adminControls.classList.remove('hidden');
+                currentUserInfo.innerHTML = `
+                    <p class="font-semibold mb-2">Student Out: ${current_user}</p>
+                    <button onclick="window.handleMarkReturned('${current_user}')" 
+                            class="w-full bg-green-500 text-white font-bold py-2 px-3 rounded-lg hover:bg-green-600 transition duration-200 text-sm">
+                        Mark ${current_user} as Returned
+                    </button>
+                `;
+            } else if (queue.length > 0) {
+                adminControls.classList.remove('hidden');
+                const nextPerson = queue[0];
+                currentUserInfo.innerHTML = `
+                    <p class="font-semibold mb-2">Next in Line: ${nextPerson}</p>
+                    <button onclick="window.sendNextInQueue()" 
+                            class="w-full bg-indigo-500 text-white font-bold py-2 px-3 rounded-lg hover:bg-indigo-600 transition duration-200 text-sm">
+                        Send ${nextPerson} Out Now
+                    </button>
+                `;
+            } else {
+                currentUserInfo.innerHTML = '<p class="text-gray-600">The bathroom is currently available. No action needed.</p>';
+            }
+            
+            // 4. Re-enable/update Join Button
+            joinBtn.disabled = false;
+            joinText.textContent = 'Join Queue';
+            const inputName = nameInput.value.trim();
+            if (inputName && (current_user === inputName || queue.includes(inputName))) {
+                joinText.textContent = 'Already in Queue or Out';
+                joinBtn.disabled = true;
+            } else {
+                joinText.textContent = 'Join Queue';
+            }
+        }
+
+        /** Starts or updates the elapsed time timer */
+        function startTimer(startTime) {
+            stopTimer(); // Clear any existing timer
+            const timerElement = document.getElementById('timer');
+            if (!timerElement) return;
+
+            function update() {
+                const elapsedMs = Date.now() - startTime;
+                timerElement.textContent = formatTime(elapsedMs);
+            }
+
+            update(); // Initial update
+            timerInterval = setInterval(update, 1000);
+        }
+
+        /** Stops the elapsed time timer */
+        function stopTimer() {
+            if (timerInterval) {
+                clearInterval(timerInterval);
+                timerInterval = null;
+            }
+        }
+
+        /** Handles the student joining the queue */
+        window.handleJoinQueue = async function() {
+            const name = nameInput.value.trim();
+            if (!name) {
+                // Use a visual cue instead of alert()
+                nameInput.classList.add('ring-2', 'ring-red-500');
+                setTimeout(() => nameInput.classList.remove('ring-2', 'ring-red-500'), 1500);
+                return;
+            }
+            
+            joinBtn.disabled = true;
+            joinText.textContent = 'Adding...';
+
+            await runWithBackoff(async () => {
+                const docSnap = await getDoc(queueRef);
+                let state = docSnap.exists() ? docSnap.data() : { queue: [], current_user: null, start_time: null };
+                
+                // Prevent duplicate entries
+                if (state.current_user === name || (state.queue && state.queue.includes(name))) {
+                    console.warn(`${name} is already in the queue or currently out.`);
+                    return; 
+                }
+
+                // Add to queue (ensure queue is initialized as array)
+                state.queue = Array.isArray(state.queue) ? state.queue : [];
+                state.queue.push(name);
+
+                // If no one is currently out, send them immediately
+                if (!state.current_user) {
+                    const nextName = state.queue.shift(); // Remove from queue
+                    state.current_user = nextName;
+                    state.start_time = Date.now();
+                }
+
+                await setDoc(queueRef, state);
+                nameInput.value = ''; // Clear input on success
+            });
+            
+            joinBtn.disabled = false;
+            joinText.textContent = 'Join Queue';
+        }
+
+        /** Handles marking the current user as returned and sending the next person */
+        window.handleMarkReturned = async function(returnedUser) {
+            joinBtn.disabled = true;
+            
+            await runWithBackoff(async () => {
+                const docSnap = await getDoc(queueRef);
+                if (!docSnap.exists()) return;
+
+                let state = docSnap.data();
+                
+                // 1. Log the trip to history
+                if (state.current_user === returnedUser) {
+                    await logUsageHistory(returnedUser);
+                }
+
+                // 2. Clear current user and check queue
+                const updateData = {
+                    current_user: null,
+                    start_time: null,
+                    last_updated: Date.now()
+                };
+                
+                // 3. Automatically send next person if queue is not empty
+                if (state.queue && state.queue.length > 0) {
+                    const nextName = state.queue.shift(); // Get and remove first element
+                    updateData.current_user = nextName;
+                    updateData.start_time = Date.now();
+                    updateData.queue = state.queue; // Update the queue array
+                } else {
+                    updateData.queue = []; // Ensure queue is an empty array if empty
+                }
+
+                await updateDoc(queueRef, updateData);
+            });
+
+            joinBtn.disabled = false;
+        }
+
+        /** Manually trigger sending the next person */
+        window.sendNextInQueue = async function() {
+            joinBtn.disabled = true;
+            
+            await runWithBackoff(async () => {
+                const docSnap = await getDoc(queueRef);
+                if (!docSnap.exists()) return;
+
+                let state = docSnap.data();
+
+                if (!state.current_user && state.queue && state.queue.length > 0) {
+                    const nextName = state.queue.shift(); // Get and remove first element
+                    await updateDoc(queueRef, {
+                        current_user: nextName,
+                        start_time: Date.now(),
+                        queue: state.queue,
+                        last_updated: Date.now()
+                    });
+                }
+            });
+
+            joinBtn.disabled = false;
+        }
+        
+        // --- Firebase Setup and Realtime Listener ---
+
+        async function initializeFirebase() {
+            try {
+                // Initialize services
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                // 1. Authenticate (using provided token or anonymously)
+                if (initialAuthToken) {
+                    await runWithBackoff(() => signInWithCustomToken(auth, initialAuthToken));
+                } else {
+                    await runWithBackoff(() => signInAnonymously(auth));
+                }
+
+                // Wait for auth state change to confirm user ID
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        authStatus.textContent = `User ID: ${userId.substring(0, 8)}... (App: ${appId.substring(0, 8)}...)`;
+                        isAuthReady = true;
+                        startRealtimeListeners();
+                    } else {
+                        console.error("Authentication failed.");
+                        authStatus.textContent = "Authentication failed. Cannot load data.";
+                    }
+                });
+                
+            } catch (error) {
+                console.error("Error initializing Firebase:", error);
+                authStatus.textContent = "Error connecting to service. Check console for details.";
+            }
+        }
+
+        /** Sets up all real-time listeners (Queue and History) */
+        function startRealtimeListeners() {
+            if (!db || !isAuthReady) return;
+            
+            // --- 1. Queue State Listener (Shared Public Data) ---
+            const queuePath = `artifacts/${appId}/public/data/bathroomQueue`;
+            queueRef = doc(db, queuePath, 'queueState');
+
+            // Set up initial queue state if the document doesn't exist
+            runWithBackoff(async () => {
+                const docSnap = await getDoc(queueRef);
+                if (!docSnap.exists()) {
+                    await setDoc(queueRef, {
+                        queue: [],
+                        current_user: null,
+                        start_time: null,
+                        last_updated: Date.now()
+                    });
+                }
+            });
+
+            onSnapshot(queueRef, (doc) => {
+                if (doc.exists()) {
+                    renderState(doc.data());
+                } else {
+                    renderState({ queue: [], current_user: null, start_time: null });
+                }
+            }, (error) => {
+                console.error("Error listening to Queue Firestore:", error);
+            });
+
+
+            // --- 2. Usage History Listener (Shared Public Data) ---
+            const historyPath = `artifacts/${appId}/public/data/usage_history`;
+            historyCollectionRef = collection(db, historyPath);
+            
+            // Query all documents in the usage history collection
+            const historyQuery = query(historyCollectionRef); 
+
+            onSnapshot(historyQuery, (snapshot) => {
+                if (snapshot.docs.length > 0) {
+                    renderUsageHistory(snapshot.docs);
+                } else {
+                    renderUsageHistory([]);
+                }
+            }, (error) => {
+                console.error("Error listening to History Firestore:", error);
+            });
+        }
+
+        // Initialize the app on load
+        initializeFirebase();
+
+    </script>
+</body>
+</html>
